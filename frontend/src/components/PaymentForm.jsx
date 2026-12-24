@@ -3,11 +3,16 @@ import { QRCodeSVG } from "qrcode.react";
 import { useTranslation } from "react-i18next";
 import { generateStellarPaymentUri, availableMemoTypes } from "../utils/stellarUri";
 import { encodeMemo } from "../utils/stellarMemo";
-import { getStudent, getPaymentInstructions, getStudentPayments, getStudentBalance, getPaymentRefunds, createPaymentIntent, renewPaymentIntent } from "../services/api";
-import { usePaymentIntentCountdown } from "../hooks/usePaymentIntentCountdown";
+import { getStudent, getPaymentInstructions, getStudentPayments, getStudentBalance, getPaymentRefunds, getPaymentPlan } from "../services/api";
+import { createPaymentIntent } from "../services/api";
 import DisputeForm from "./DisputeForm";
+import VirtualTransactionList from "./VirtualTransactionList";
+import { useSessionGuard } from "../hooks/useSessionGuard";
+import { useSessionExpiryWarning } from "../hooks/useSessionExpiryWarning";
+import PaymentConfirmationStep from "./PaymentConfirmationStep";
 import { getErrorMessage } from "../utils/errorMessages";
 import { IconCopy, IconCheck, IconAlertTriangle, IconSearch, IconDownload } from "./Icons";
+import TimestampDisplay from "./TimestampDisplay";
 
 const STATUS_BADGE = {
   valid:     { cls: "badge badge-success", key: "status.validation.valid" },
@@ -49,7 +54,12 @@ function InfoRow({ label, children }) {
   );
 }
 
-export default function PaymentForm({ initialStudentId = "" }) {
+export default function PaymentForm({ initialStudentId = "", disabled = false, tokenExp = null }) {
+  const { t } = useTranslation();
+  const [intent, setIntent] = useState(null);
+  const [secondsLeft, setSecondsLeft] = useState(0);
+  const [amountChange, setAmountChange] = useState(null);
+  const [refreshing, setRefreshing] = useState(false);
   const [studentId, setStudentId]             = useState(initialStudentId);
   const [shareCopied, setShareCopied]         = useState(false);
   const [student, setStudent]                 = useState(null);
@@ -62,28 +72,60 @@ export default function PaymentForm({ initialStudentId = "" }) {
   const [copied, setCopied]                   = useState(null);
   const [hasDeletedPayments, setHasDeletedPayments] = useState(false);
   const [balanceError, setBalanceError]         = useState(false);
-  const [disputingTx, setDisputingTx]           = useState(null);
   const [disputedTxs, setDisputedTxs]         = useState(new Set());
   const [refunds, setRefunds]                 = useState({}); // txHash -> refund
-  // Payment intent TTL — issue #871
-  const [intent, setIntent]                   = useState(null); // { expiresAt, serverNowMs }
-  const [intentRenewing, setIntentRenewing]   = useState(false);
-  const [intentRenewError, setIntentRenewError] = useState("");
+  // #101 — confirmation step: after lookup, the user must review and confirm
+  // the payment details before the QR code and wallet address are revealed.
+  const [confirmed, setConfirmed]             = useState(false);
   // #1118 — wallets that cannot send free-text memos can switch the QR code to
   // MEMO_ID or MEMO_HASH; all three decode back to the same payment reference.
   const [memoType, setMemoType]               = useState("MEMO_TEXT");
+  // #253 — draft restored banner: shown once after a session-expiry re-login
+  // restores the student ID from sessionStorage.
+  const [showDraftRestoredBanner, setShowDraftRestoredBanner] = useState(false);
+  // #253 — session expiry warning toast: shown 5 minutes before token expiry.
+  const [showExpiryWarning, setShowExpiryWarning] = useState(false);
   const errorRef    = useRef(null);
   const debounceRef = useRef(null);
   const qrWrapperRef = useRef(null);
+  const rateDialogRef = useRef(null);
+  const rateExpired = Boolean(intent && secondsLeft === 0);
   // Holds the AbortController for the in-flight lookup so a superseded request
   // can be cancelled before the next one starts (race-condition fix).
   const lookupAbortRef = useRef(null);
 
-  // TTL countdown derived from server-issued expiresAt — issue #871.
-  const { secondsLeft, isExpired } = usePaymentIntentCountdown({
-    expiresAt: intent?.expiresAt ?? null,
-    serverNowMs: intent?.serverNowMs ?? null,
+  // Issue #5 — session guard: save the non-sensitive student ID draft when the
+  // session expires so it can be restored after re-authentication.
+  // Sensitive fields (walletAddress, memo, txHash, amounts) are never persisted.
+  const { saveDraft, restoreDraft, clearDraft: clearSavedDraft } = useSessionGuard({
+    onSessionExpired: () => saveDraft({ studentId }),
   });
+
+  // Issue #253 — session expiry warning: fire a toast 5 minutes before the
+  // JWT expires so the user has time to finish or save their work.
+  useSessionExpiryWarning({
+    tokenExp,
+    onWarning: () => setShowExpiryWarning(true),
+  });
+
+  // Restore a safe draft (studentId only) left from a previous session expiry.
+  // This runs once on mount, after which the draft is removed from storage.
+  useEffect(() => {
+    const draft = restoreDraft();
+    if (draft?.studentId && !initialStudentId?.trim()) {
+      setStudentId(draft.studentId);
+      // Show the "draft restored" banner so the user knows their data came back.
+      setShowDraftRestoredBanner(true);
+    }
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Issue #253 — clear the saved draft once the user has confirmed payment
+  // details (i.e. the data has been successfully used and is no longer needed).
+  useEffect(() => {
+    if (confirmed && student) {
+      clearSavedDraft();
+    }
+  }, [confirmed, student, clearSavedDraft]);
 
   function handleStudentIdChange(e) {
     const value = e.target.value;
@@ -99,6 +141,54 @@ export default function PaymentForm({ initialStudentId = "" }) {
     };
   }, []);
 
+  useEffect(() => {
+    if (!intent) return;
+    let timer;
+    function syncTimer() {
+      clearInterval(timer);
+      if (document.hidden) return;
+      const tick = () => {
+        const remaining = Math.max(0, Math.ceil((Date.parse(intent.expiresAt) - Date.now()) / 1000));
+        setSecondsLeft(remaining);
+        if (!remaining) clearInterval(timer);
+      };
+      timer = setInterval(tick, 1000);
+      tick();
+    }
+    syncTimer();
+    document.addEventListener("visibilitychange", syncTimer);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", syncTimer);
+    };
+  }, [intent]);
+
+  useEffect(() => {
+    if (rateExpired) rateDialogRef.current?.showModal();
+  }, [rateExpired]);
+
+  async function refreshRate() {
+    if (refreshing) return;
+    const controller = lookupAbortRef.current;
+    if (!controller || disabled) return;
+    setRefreshing(true);
+    setError("");
+    try {
+      const { data } = await createPaymentIntent(student.studentId, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      setAmountChange(String(intent.amount) === String(data.amount) ? null : { from: intent.amount, to: data.amount });
+      setInstructions({ ...instructions, feeAmount: data.amount, memo: data.memo });
+      setSecondsLeft(Math.max(0, Math.ceil((Date.parse(data.expiresAt) - Date.now()) / 1000)));
+      setIntent(data);
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        setError(getErrorMessage(err.response?.data?.code, t("paymentForm.rateRefreshFailed", "Could not refresh the rate. Try again.")));
+      }
+    } finally {
+      if (!controller.signal.aborted) setRefreshing(false);
+    }
+  }
+
   const lookupStudent = useCallback(async (id) => {
     if (!id.trim()) return;
 
@@ -110,16 +200,29 @@ export default function PaymentForm({ initialStudentId = "" }) {
     setError("");
     setStudent(null);
     setInstructions(null);
+    setIntent(null);
+    setAmountChange(null);
+    setRefreshing(false);
     setPayments(null);
     setPaymentPlan(null);
     setHasDeletedPayments(false);
     setBalanceError(false);
-    setIntent(null);
-    setIntentRenewError("");
+    setConfirmed(false); // #101 — reset confirmation when looking up a new student
     setLoading(true);
     setPaymentsLoading(true);
     try {
       const signal = controller.signal;
+      if (schoolSlug) {
+        const config = { signal, headers: { "X-School-Slug": schoolSlug } };
+        const [studentResponse, instructionResponse] = await Promise.all([
+          getPublicStudent(id, config),
+          getPaymentInstructions(id, config),
+        ]);
+        setStudent({ ...studentResponse.data, studentId: id });
+        setInstructions(instructionResponse.data);
+        return;
+      }
+
       const [stuRes, instrRes, payRes, balRes, planRes] = await Promise.allSettled([
         getStudent(id, { signal }),
         getPaymentInstructions(id, { signal }),
@@ -132,31 +235,21 @@ export default function PaymentForm({ initialStudentId = "" }) {
         }),
         getPaymentPlan(id, { signal }).catch(() => null),
       ]);
-      setStudent(stuRes.data);
-      setInstructions(instrRes.data);
-      const paymentsList = payRes.data?.payments ?? payRes.data ?? [];
+      if (stuRes.status === "rejected") throw stuRes.reason;
+
+      if (instrRes.status === "rejected") throw instrRes.reason;
+      const { data } = await createPaymentIntent(id, { signal });
+      if (signal.aborted) return;
+      setStudent(stuRes.value?.data ?? null);
+      setInstructions({ ...instrRes.value.data, feeAmount: data.amount, memo: data.memo });
+      setSecondsLeft(Math.max(0, Math.ceil((Date.parse(data.expiresAt) - Date.now()) / 1000)));
+      setIntent(data);
+      setPaymentPlan(planRes.status === "fulfilled" ? planRes.value?.data ?? null : null);
+      const paymentsData = payRes.status === "fulfilled" ? payRes.value?.data : [];
+      const paymentsList = paymentsData?.payments ?? paymentsData ?? [];
       setPayments(paymentsList);
-      setHasDeletedPayments(balRes?.data?.hasDeletedPayments === true);
-      // Fetch a payment intent to get a server-issued expiresAt for the countdown — issue #871.
-      // Fire-and-forget: a failed intent fetch must not block the payment instructions UI.
-      if (instrRes.status === 'fulfilled' && instrRes.value?.data) {
-        try {
-          const localBeforeFetch = Date.now();
-          const intentRes = await createPaymentIntent({
-            studentId: id,
-          });
-          // serverNowMs approximates server time at the moment of the response.
-          // We use the midpoint of the round-trip as a best estimate.
-          const localAfterFetch = Date.now();
-          const serverNowMs = localBeforeFetch + Math.floor((localAfterFetch - localBeforeFetch) / 2);
-          if (intentRes?.data?.expiresAt) {
-            setIntent({ expiresAt: intentRes.data.expiresAt, serverNowMs });
-          }
-        } catch {
-          // A failed intent fetch is non-fatal; the payment instructions are
-          // still displayed, just without a countdown.
-        }
-      }
+      const balanceData = balRes.status === "fulfilled" ? balRes.value?.data : null;
+      setHasDeletedPayments(balanceData?.hasDeletedPayments === true);
       // Fetch refunds for each payment
       const newRefunds = {};
       for (const p of paymentsList) {
@@ -193,7 +286,7 @@ export default function PaymentForm({ initialStudentId = "" }) {
         setPaymentsLoading(false);
       }
     }
-  }, [t]);
+  }, [t, schoolSlug]);
 
   // #1344 — a bookmarked/shared /pay/:studentId URL pre-fills the lookup so a
   // parent doesn't have to retype the student ID on every visit.
@@ -202,7 +295,10 @@ export default function PaymentForm({ initialStudentId = "" }) {
   }, [initialStudentId, lookupStudent]);
 
   function sharePaymentUrl(id) {
-    return `${window.location.origin}/pay/${encodeURIComponent(id)}`;
+    const base = `${window.location.origin}/pay/`;
+    return schoolSlug
+      ? `${base}${encodeURIComponent(schoolSlug)}?student=${encodeURIComponent(id)}`
+      : `${base}${encodeURIComponent(id)}`;
   }
 
   async function copyShareLink() {
@@ -261,7 +357,6 @@ export default function PaymentForm({ initialStudentId = "" }) {
   }
 
   const isTestnet = process.env.NEXT_PUBLIC_STELLAR_NETWORK === "testnet";
-  const { t } = useTranslation();
 
   // Renew the payment intent after expiry — issue #871.
   const renewIntent = useCallback(async () => {
@@ -286,6 +381,73 @@ export default function PaymentForm({ initialStudentId = "" }) {
   return (
     <>
       
+
+      {/* #253 — Session expiry warning toast: shown 5 minutes before the JWT
+          expires. The user can dismiss it; the actual expiry is handled by
+          the axios interceptor and useSessionGuard. */}
+      {showExpiryWarning && (
+        <div
+          role="alert"
+          className="alert alert-warning"
+          style={{
+            marginBottom: "0.75rem",
+            fontSize: "0.8125rem",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "0.5rem",
+          }}
+        >
+          <span style={{ display: "flex", alignItems: "center", gap: "0.4rem" }}>
+            <IconAlertTriangle size={14} />
+            {t("sessionExpiry.warningToast", { minutes: 5 })}
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            style={{ flexShrink: 0 }}
+            aria-label={t("actions.hide")}
+            onClick={() => setShowExpiryWarning(false)}
+          >
+            {t("actions.hide")}
+          </button>
+        </div>
+      )}
+
+      {/* #253 — Draft restored banner: shown once after re-authentication
+          restores the student ID that was saved before the session expired. */}
+      {showDraftRestoredBanner && (
+        <div
+          role="status"
+          className="alert alert-info"
+          style={{
+            marginBottom: "0.75rem",
+            fontSize: "0.8125rem",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "0.5rem",
+          }}
+        >
+          <span style={{ display: "flex", alignItems: "center", gap: "0.4rem" }}>
+            <IconCheck size={14} />
+            {t("sessionExpiry.draftRestored")}
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            style={{ flexShrink: 0 }}
+            aria-label={t("sessionExpiry.discardDraft")}
+            onClick={() => {
+              clearSavedDraft();
+              setStudentId("");
+              setShowDraftRestoredBanner(false);
+            }}
+          >
+            {t("sessionExpiry.discardDraft")}
+          </button>
+        </div>
+      )}
 
       <div className="card pf-wrap">
         <div className="card-header">
@@ -327,20 +489,99 @@ export default function PaymentForm({ initialStudentId = "" }) {
                 className="form-input"
               />
             </div>
-            <button type="submit" disabled={loading || isExpired} className="btn btn-dark" style={{ width: "100%" }}>
+            <button type="submit" disabled={loading || disabled} className="btn btn-dark" style={{ width: "100%" }}>
               {loading ? t("paymentForm.lookingUp") : t("paymentForm.submit")}
             </button>
           </form>
 
-          {error && (
+          {/* Offline guard — never allow re-submit without explicit user action */}
+          {!isOnline && (
+            <div role="alert" className="alert alert-warning" style={{ marginTop: "0.75rem", fontSize: "0.8125rem" }}>
+              <IconAlertTriangle size={14} />
+              <span>{t("networkStatus.offline", "You are offline. Payment submission is disabled.")}</span>
+            </div>
+          )}
+
+          {/* Stale-state warning shown during the back-online linger window */}
+          {isOnline && wasOffline && (
+            <div role="status" className="alert alert-warning" style={{ marginTop: "0.75rem", fontSize: "0.8125rem", display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.5rem" }}>
+              <span>{t("networkStatus.staleWarning", "Your connection was interrupted. Data may be stale.")}</span>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                style={{ color: "inherit", borderColor: "currentColor", opacity: 0.85, flexShrink: 0 }}
+                onClick={() => {
+                  if (studentId.trim()) lookupStudent(studentId.trim());
+                }}
+              >
+                {t("actions.retry")}
+              </button>
+            </div>
+          )}
+
+          {error && !rateExpired && (
             <div ref={errorRef} role="alert" tabIndex="-1" className="alert alert-danger" style={{ marginTop: "1rem" }}>
               <IconAlertTriangle size={15} />
               <span>{error}</span>
             </div>
           )}
 
-          {student && instructions && (
+          {student && instructions && intent && (
             <div style={{ marginTop: "1.25rem" }}>
+              <p role="timer">
+                {t("paymentForm.rateLocked", "Rate locked for {{time}}", {
+                  time: `${Math.floor(secondsLeft / 60)}:${String(secondsLeft % 60).padStart(2, "0")}`,
+                })}
+              </p>
+              {secondsLeft > 0 && secondsLeft <= 120 && (
+                <div role="status" className="alert alert-warning">
+                  {t("paymentForm.rateExpiring", "Rate expiring soon — complete payment now")}
+                </div>
+              )}
+              {amountChange && (
+                <div role="status" className="alert alert-warning">
+                  {t("paymentForm.rateChanged", "Amount changed from {{from}} to {{to}} due to a rate update", amountChange)}
+                </div>
+              )}
+              {rateExpired && (
+                <dialog
+                  ref={rateDialogRef}
+                  aria-labelledby="payment-rate-expired"
+                  onCancel={(event) => event.preventDefault()}
+                  style={{ margin: "auto", padding: "1.5rem", maxWidth: "min(90vw, 28rem)" }}
+                >
+                  <h2 id="payment-rate-expired">{t("paymentForm.rateExpired", "Rate expired")}</h2>
+                  {error && <p role="alert">{error}</p>}
+                  <button type="button" className="btn btn-dark" onClick={refreshRate} disabled={refreshing || disabled}>
+                    {refreshing
+                      ? t("paymentForm.rateRefreshing", "Refreshing rate…")
+                      : t("paymentForm.rateRefresh", "Refresh and get the latest rate")}
+                  </button>
+                </dialog>
+              )}
+              {/* #101 — confirmation step: user must review & confirm before
+                  payment details (QR code, wallet address) are revealed.
+                  Once confirmed, this block renders the full payment UI. */}
+              {!confirmed && secondsLeft > 0 && (
+                <PaymentConfirmationStep
+                  student={student}
+                  instructions={instructions}
+                  onConfirm={() => {
+                    if (Date.parse(intent.expiresAt) > Date.now()) setConfirmed(true);
+                    else setSecondsLeft(0);
+                  }}
+                  onEdit={() => {
+                    setStudent(null);
+                    setInstructions(null);
+                    setPayments(null);
+                    setConfirmed(false);
+                    setStudentId("");
+                  }}
+                />
+              )}
+
+              {confirmed && secondsLeft > 0 && (
+              <>
               {isTestnet && (
                 <div className="alert alert-warning" style={{ marginBottom: "1rem", fontSize: "0.8125rem" }}>
                   <IconAlertTriangle size={14} />
@@ -591,10 +832,12 @@ export default function PaymentForm({ initialStudentId = "" }) {
                   {t("paymentForm.acceptedAssets")} {instructions.acceptedAssets.map(a => a.displayName).join(", ")}
                 </p>
               )}
+              </>
+              )} {/* end confirmed */}
             </div>
           )}
 
-          {/* Payment History */}
+          {/* Payment History — virtualized via react-window (Issue #7) */}
           {(payments !== null || paymentsLoading) && (
             <div style={{ marginTop: "1.75rem" }}>
               <div style={{ fontSize: "0.875rem", fontWeight: 700, color: "var(--text)", marginBottom: "0.875rem", paddingBottom: "0.625rem", borderBottom: "1px solid var(--border)" }}>
@@ -650,7 +893,7 @@ export default function PaymentForm({ initialStudentId = "" }) {
                     </div>
                     {p.confirmedAt && (
                       <div style={{ fontSize: "0.75rem", color: "var(--text-subtle)" }}>
-                        {new Date(p.confirmedAt).toLocaleString()}
+                        <TimestampDisplay iso={p.confirmedAt} />
                       </div>
                     )}
 

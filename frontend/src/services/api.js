@@ -135,6 +135,11 @@ export const deleteFeeAdjustmentRule = (id, schoolId) =>
 export const getSchool = (slug) => api.get(`/schools/${slug}`);
 export const updateSchool = (slug, data) => api.patch(`/schools/${slug}`, data);
 
+// Payment intents — issue #871
+export const createPaymentIntent = (data) => api.post('/payments/intent', data);
+// Renew by creating a fresh intent for the same student/feeCategory
+export const renewPaymentIntent = (data) => api.post('/payments/intent', data);
+
 // Payment plans
 export const createPaymentPlan = (studentId, data) =>
   api.post(`/payment-plans/${studentId}`, data);

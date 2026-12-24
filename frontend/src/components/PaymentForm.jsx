@@ -3,7 +3,8 @@ import { QRCodeSVG } from "qrcode.react";
 import { useTranslation } from "react-i18next";
 import { generateStellarPaymentUri, availableMemoTypes } from "../utils/stellarUri";
 import { encodeMemo } from "../utils/stellarMemo";
-import { getStudent, getPaymentInstructions, getStudentPayments, getStudentBalance, getPaymentRefunds } from "../services/api";
+import { getStudent, getPaymentInstructions, getStudentPayments, getStudentBalance, getPaymentRefunds, createPaymentIntent, renewPaymentIntent } from "../services/api";
+import { usePaymentIntentCountdown } from "../hooks/usePaymentIntentCountdown";
 import DisputeForm from "./DisputeForm";
 import { getErrorMessage } from "../utils/errorMessages";
 import { IconCopy, IconCheck, IconAlertTriangle, IconSearch, IconDownload } from "./Icons";
@@ -64,6 +65,10 @@ export default function PaymentForm({ initialStudentId = "" }) {
   const [disputingTx, setDisputingTx]           = useState(null);
   const [disputedTxs, setDisputedTxs]         = useState(new Set());
   const [refunds, setRefunds]                 = useState({}); // txHash -> refund
+  // Payment intent TTL — issue #871
+  const [intent, setIntent]                   = useState(null); // { expiresAt, serverNowMs }
+  const [intentRenewing, setIntentRenewing]   = useState(false);
+  const [intentRenewError, setIntentRenewError] = useState("");
   // #1118 — wallets that cannot send free-text memos can switch the QR code to
   // MEMO_ID or MEMO_HASH; all three decode back to the same payment reference.
   const [memoType, setMemoType]               = useState("MEMO_TEXT");
@@ -73,6 +78,12 @@ export default function PaymentForm({ initialStudentId = "" }) {
   // Holds the AbortController for the in-flight lookup so a superseded request
   // can be cancelled before the next one starts (race-condition fix).
   const lookupAbortRef = useRef(null);
+
+  // TTL countdown derived from server-issued expiresAt — issue #871.
+  const { secondsLeft, isExpired } = usePaymentIntentCountdown({
+    expiresAt: intent?.expiresAt ?? null,
+    serverNowMs: intent?.serverNowMs ?? null,
+  });
 
   function handleStudentIdChange(e) {
     const value = e.target.value;
@@ -103,6 +114,8 @@ export default function PaymentForm({ initialStudentId = "" }) {
     setPaymentPlan(null);
     setHasDeletedPayments(false);
     setBalanceError(false);
+    setIntent(null);
+    setIntentRenewError("");
     setLoading(true);
     setPaymentsLoading(true);
     try {
@@ -124,6 +137,26 @@ export default function PaymentForm({ initialStudentId = "" }) {
       const paymentsList = payRes.data?.payments ?? payRes.data ?? [];
       setPayments(paymentsList);
       setHasDeletedPayments(balRes?.data?.hasDeletedPayments === true);
+      // Fetch a payment intent to get a server-issued expiresAt for the countdown — issue #871.
+      // Fire-and-forget: a failed intent fetch must not block the payment instructions UI.
+      if (instrRes.status === 'fulfilled' && instrRes.value?.data) {
+        try {
+          const localBeforeFetch = Date.now();
+          const intentRes = await createPaymentIntent({
+            studentId: id,
+          });
+          // serverNowMs approximates server time at the moment of the response.
+          // We use the midpoint of the round-trip as a best estimate.
+          const localAfterFetch = Date.now();
+          const serverNowMs = localBeforeFetch + Math.floor((localAfterFetch - localBeforeFetch) / 2);
+          if (intentRes?.data?.expiresAt) {
+            setIntent({ expiresAt: intentRes.data.expiresAt, serverNowMs });
+          }
+        } catch {
+          // A failed intent fetch is non-fatal; the payment instructions are
+          // still displayed, just without a countdown.
+        }
+      }
       // Fetch refunds for each payment
       const newRefunds = {};
       for (const p of paymentsList) {
@@ -230,6 +263,26 @@ export default function PaymentForm({ initialStudentId = "" }) {
   const isTestnet = process.env.NEXT_PUBLIC_STELLAR_NETWORK === "testnet";
   const { t } = useTranslation();
 
+  // Renew the payment intent after expiry — issue #871.
+  const renewIntent = useCallback(async () => {
+    if (!student?.studentId) return;
+    setIntentRenewing(true);
+    setIntentRenewError("");
+    try {
+      const localBeforeFetch = Date.now();
+      const intentRes = await renewPaymentIntent({ studentId: student.studentId });
+      const localAfterFetch = Date.now();
+      const serverNowMs = localBeforeFetch + Math.floor((localAfterFetch - localBeforeFetch) / 2);
+      if (intentRes?.data?.expiresAt) {
+        setIntent({ expiresAt: intentRes.data.expiresAt, serverNowMs });
+      }
+    } catch {
+      setIntentRenewError(t("paymentForm.intentRenewFailed"));
+    } finally {
+      setIntentRenewing(false);
+    }
+  }, [student, t]);
+
   return (
     <>
       
@@ -274,7 +327,7 @@ export default function PaymentForm({ initialStudentId = "" }) {
                 className="form-input"
               />
             </div>
-            <button type="submit" disabled={loading} className="btn btn-dark" style={{ width: "100%" }}>
+            <button type="submit" disabled={loading || isExpired} className="btn btn-dark" style={{ width: "100%" }}>
               {loading ? t("paymentForm.lookingUp") : t("paymentForm.submit")}
             </button>
           </form>
@@ -329,6 +382,58 @@ export default function PaymentForm({ initialStudentId = "" }) {
                   {student.feePaid ? t("paymentForm.paid") : t("paymentForm.unpaid")}
                 </span>
               </InfoRow>
+
+              {/* TTL countdown — issue #871 */}
+              {intent && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  aria-atomic="true"
+                  style={{
+                    marginTop: "0.875rem",
+                    padding: "0.625rem 0.875rem",
+                    borderRadius: "var(--radius-sm)",
+                    background: isExpired ? "var(--color-danger-bg, #fef2f2)" : "var(--bg-subtle, var(--bg))",
+                    border: `1px solid ${isExpired ? "var(--color-danger, #ef4444)" : "var(--border)"}`,
+                    fontSize: "0.8125rem",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "0.75rem",
+                    flexWrap: "wrap",
+                  }}
+                >
+                  {isExpired ? (
+                    <>
+                      <span style={{ display: "flex", alignItems: "center", gap: "0.4rem", color: "var(--color-danger, #ef4444)", fontWeight: 600 }}>
+                        <IconAlertTriangle size={14} />
+                        {t("paymentForm.intentExpired")}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={renewIntent}
+                        disabled={intentRenewing}
+                        className="btn btn-sm btn-ghost"
+                        style={{ flexShrink: 0 }}
+                      >
+                        {intentRenewing ? t("paymentForm.intentRenewing") : t("paymentForm.intentRenew")}
+                      </button>
+                    </>
+                  ) : (
+                    <span style={{ color: "var(--text-muted)" }}>
+                      {t("paymentForm.intentExpiresIn", {
+                        time: `${Math.floor(secondsLeft / 60)}:${String(secondsLeft % 60).padStart(2, "0")}`,
+                      })}
+                    </span>
+                  )}
+                </div>
+              )}
+              {intentRenewError && (
+                <div role="alert" className="alert alert-danger" style={{ marginTop: "0.5rem", fontSize: "0.8125rem" }}>
+                  <IconAlertTriangle size={14} />
+                  <span>{intentRenewError}</span>
+                </div>
+              )}
               {instructions.paymentLimits && (
                 <>
                   <InfoRow label={t("paymentForm.minAmount")}>

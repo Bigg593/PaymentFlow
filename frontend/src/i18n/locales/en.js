@@ -268,6 +268,12 @@ const en = {
     noPayments: "No payments recorded yet.",
     raiseDispute: "Raise Dispute",
     disputeSubmitted: "Dispute submitted",
+    // Payment intent TTL countdown — issue #871
+    intentExpiresIn: "Session expires in {{time}}",
+    intentExpired: "Payment session expired.",
+    intentRenew: "Start a new session",
+    intentRenewing: "Renewing…",
+    intentRenewFailed: "Could not renew the session. Please try again.",
   },
 
   verifyPayment: {
